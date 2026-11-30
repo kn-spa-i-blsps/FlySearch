@@ -18,6 +18,10 @@ from mission_control.utils.logger import get_configured_logger
 
 logger = get_configured_logger(__name__)
 
+# Enough for one move/found call in the qwen3_coder format after the thinking is closed.
+FORCED_TOOL_CALL_MAX_TOKENS = 256
+THINKING_CUT_OFF_NOTE = "I am out of thinking budget, so I will act on what I have seen so far."
+
 
 def image_to_data_url(image: Image.Image) -> str:
     buffer = io.BytesIO()
@@ -87,24 +91,44 @@ class OpenAIChatConversation(ToolConversation):
         system = [{"role": "system", "content": self.system_prompt}] if self.system_prompt else []
         return system + self.native
 
-    async def _generate(self) -> AssistantReply:
-        kwargs = {}
-        if self.max_tokens is not None:
-            kwargs["max_tokens"] = self.max_tokens
-
+    async def _create(self, max_tokens: int | None, messages: list[dict[str, Any]], **extra_body):
+        kwargs = {"max_tokens": max_tokens} if max_tokens is not None else {}
         response = await asyncio.to_thread(
             self.client.chat.completions.create,
             model=self.model_name,
-            messages=self._messages(),
+            messages=messages,
             tools=[{"type": t["type"], "function": {k: v for k, v in t["function"].items() if k != "return"}} for t in TOOLS],
-            extra_body={"chat_template_kwargs": self.chat_template_kwargs},
+            extra_body={"chat_template_kwargs": self.chat_template_kwargs, **extra_body},
             **kwargs,
         )
-        choice = response.choices[0]
+        return response.choices[0]
+
+    async def _generate(self) -> AssistantReply:
+        choice = await self._create(self.max_tokens, self._messages())
         message = choice.message
         # vLLM returns the thinking block separately when started with --reasoning-parser.
         reasoning = getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None) or ""
         logger.info(f"llm response (finish_reason={choice.finish_reason}): {message.content!r}")
+
+        if choice.finish_reason == "length" and not message.tool_calls:
+            # The thinking used up max_tokens before the tool call (base Qwen sometimes keeps
+            # thinking; FlyLoRA was trained to be brief). The cut-off thinking is given back as
+            # a finished <think> block and the model continues right after it, so the mission
+            # gets a move/found instead of an empty reply.
+            logger.warning(
+                f"[VLM] {self.model_name} hit max_tokens={self.max_tokens} while thinking "
+                f"({len(reasoning)} chars); asking it to finish with a tool call."
+            )
+            reasoning = f"{reasoning.rstrip()}\n\n{THINKING_CUT_OFF_NOTE}"
+            partial = {"role": "assistant", "content": "", "reasoning": reasoning}
+            choice = await self._create(
+                FORCED_TOOL_CALL_MAX_TOKENS,
+                self._messages() + [partial],
+                add_generation_prompt=False,
+                continue_final_message=True,
+            )
+            message = choice.message
+            logger.info(f"tool call after cut-off thinking (finish_reason={choice.finish_reason}): {message.tool_calls}")
 
         calls = [
             ToolCall(name=tc.function.name, arguments=_parse_arguments(tc.function.arguments), call_id=tc.id)

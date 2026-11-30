@@ -229,3 +229,20 @@ class TestGeminiConversation:
 
         assert generate.call_count == 2
         assert conversation.last_reply.tool_calls[0].name == "found"
+
+
+def test_thinking_cut_off_at_max_tokens_is_finished_with_a_tool_call():
+    cut_off = chat_response(reasoning="looking at the grass")
+    cut_off.choices[0].finish_reason = "length"
+    conversation, create = chat_conversation(cut_off, chat_response(calls=[("move", {"dx": 0, "dy": 5, "dz": 0})]))
+
+    send(conversation, ["intro", image(), "Task"])
+
+    retry = create.call_args.kwargs
+    assert retry["extra_body"]["continue_final_message"] is True
+    assert retry["extra_body"]["add_generation_prompt"] is False
+    partial = retry["messages"][-1]
+    assert partial["role"] == "assistant" and partial["reasoning"].startswith("looking at the grass")
+    assert conversation.last_reply.tool_calls[0].name == "move"
+    # Only the finished assistant turn stays in the history.
+    assert [m["role"] for m in conversation.native] == ["user", "assistant"]
