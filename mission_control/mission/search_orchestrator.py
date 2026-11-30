@@ -1,3 +1,4 @@
+import math
 from enum import Enum, auto
 
 from mission_control.core.action_status import ActionStatus
@@ -25,10 +26,32 @@ from mission_control.core.events import (
     VlmAnalysisCompleted,
     VlmErrorOccurred,
 )
+from mission_control.ai.prompt_helpers.training_prompt import (
+    altitude_limit_reason,
+    format_bounds,
+    format_initial_observation,
+    format_move_feedback,
+    format_position,
+    format_step_observation,
+)
 from mission_control.core.interfaces import EventBus, PromptHelper
+from mission_control.utils.heading import (
+    heading_compensation_enabled,
+    read_yaw,
+    to_drone_command,
+)
 from mission_control.utils.logger import get_configured_logger
+from mission_control.utils.parsers import get_height_async
 
 logger = get_configured_logger(__name__)
+
+# Rounding slack, so that e.g. 12.6m - 2.6m counts as reaching the 10m limit.
+ALTITUDE_EPSILON_M = 0.05
+# Telemetry and the expected altitude closer than this are taken to agree.
+ALTITUDE_AGREEMENT_M = 0.5
+# Below the minimum by less than this is barometer noise around a descent that
+# stopped at the limit; the drone is only sent back up when it is lower.
+ALTITUDE_NOISE_M = 1.0
 
 
 class MissionState(Enum):
@@ -54,11 +77,36 @@ class SearchOrchestrator:
         self.initial_prompt: str = ""
         self.drone_id: str = ""
         self.state: MissionState = MissionState.IDLE
-        self.is_warning: bool = False
         self.max_moves: int = 0
         self.prompt_helper = prompts
         self.current_move = None
+        # What is actually sent to the drone for current_move (heading-compensated).
+        self.current_drone_move = None
         self.move_failures = 0
+        # Heading (rad) recorded with the photo the VLM is currently looking at.
+        self.photo_yaw: float | None = None
+        self.heading_compensation = heading_compensation_enabled()
+
+        # Mission parameters shown to the model in each observation (training format).
+        self.task_hint: str = ""
+        self.half_area: float = 40.0
+        self.min_altitude: float = 10.0
+        self.max_altitude: float = 120.0
+        # Horizontal position relative to the start point, in the camera frame
+        # (x right, y toward the top of the image), summed from executed moves.
+        self.position_xy: tuple[float, float] = (0.0, 0.0)
+        self.last_altitude: float | None = None
+        # Altitude the drone should be at after the last executed move. The drone reports
+        # a move as done after a fixed time, so right after a descent the telemetry can
+        # still show the old altitude (seen in flights: 12.6m reported, 7.8m real one step
+        # later). The limits are checked against the lower of the two readings.
+        self.expected_altitude: float | None = None
+        self.planned_altitude: float | None = None
+        self.altitude_before_move: float | None = None
+        self.observation_sent: bool = False
+        # Feedback line for the next observation, in the training env wording.
+        self.feedback: str = format_move_feedback(True, "", True)
+        self.pending_feedback: str = self.feedback
 
         self.event_bus.subscribe(
             PhotoWithTelemetryReceived, self.handle_photo_and_telemetry
@@ -83,6 +131,10 @@ class SearchOrchestrator:
             kind = event.prompt_type
             kv = event.prompt_args
             glimpses = int(kv.get("glimpses", 0))
+            self.task_hint = f"Find {kv.get('object', 'helipad')}"
+            self.half_area = float(kv.get("area", 80)) / 2
+            self.min_altitude = float(kv.get("minimum_altitude", 10))
+            self.max_altitude = float(kv.get("maximum_altitude", 120))
 
             self.max_moves = glimpses - 1
             if self.max_moves == -1:
@@ -124,15 +176,29 @@ class SearchOrchestrator:
             )
             return
 
+        self.last_altitude = float(await get_height_async(event.telemetry_path))
+        self.photo_yaw = read_yaw(event.telemetry_path)
+        self._resync_expected_altitude()
         command = AnalyzePhotoCommand(
             chat_id=self.mission_id,
-            is_warning=self.is_warning,
             photo_path=event.photo_path,
             telemetry_path=event.telemetry_path,
+            observation_text=self._observation_text(),
+            initial=not self.observation_sent,
         )
-        self.is_warning = False
+        self.observation_sent = True
         self.state = MissionState.WAITING_FOR_VLM
         await self.event_bus.publish(command)
+
+    def _observation_text(self) -> str:
+        # In training, "Max steps" counts tool calls: the model may call found() after
+        # max_steps - 1 moves, which matches glimpses = max_moves + 1 here.
+        max_steps = self.max_moves + 1
+        position = format_position(*self.position_xy, self.last_altitude)
+        bounds = format_bounds(self.half_area, self.min_altitude, self.max_altitude)
+        if not self.observation_sent:
+            return format_initial_observation(self.task_hint, position, bounds, max_steps)
+        return format_step_observation(self.feedback, position, self.moves_performed, max_steps, bounds)
 
     async def handle_vlm_analysis(self, event: VlmAnalysisCompleted):
         if self.mission_id != event.chat_id:
@@ -153,8 +219,9 @@ class SearchOrchestrator:
             await self._terminate_mission(found=False)
             return
 
+        move = self._clamp_to_altitude_limits(event.move)
         command = AskUserConfirmationCommand(
-            mission_id=self.mission_id, reasoning=event.reasoning, move=event.move
+            mission_id=self.mission_id, reasoning=event.reasoning, move=move
         )
         self.state = MissionState.WAITING_FOR_USER
         await self.event_bus.publish(command)
@@ -173,7 +240,8 @@ class SearchOrchestrator:
             return
 
         if event.decision == ActionStatus.WARNING:
-            self.is_warning = True
+            # The operator rejected the move as unsafe; reported like a blocked move in training.
+            self.feedback = format_move_feedback(False, "Obstacle collision", False)
             self.state = MissionState.WAITING_FOR_DRONE
             await self.event_bus.publish(
                 GetPhotoAndTelemetryCommand(drone_id=self.drone_id)
@@ -181,10 +249,81 @@ class SearchOrchestrator:
 
         if event.decision == ActionStatus.CONFIRMED:
             self.current_move = event.move
+            self.current_drone_move = self._drone_move(event.move)
             self.move_failures = 0
-            command = ExecuteMoveCommand(drone_id=self.drone_id, move=event.move)
+            base = self.last_altitude
+            if self.expected_altitude is not None:
+                base = min(base, self.expected_altitude)
+            self.planned_altitude = None if base is None else base + event.move[2]
+            command = ExecuteMoveCommand(drone_id=self.drone_id, move=self.current_drone_move)
             self.state = MissionState.WAITING_FOR_ACK
             await self.event_bus.publish(command)
+
+    def _resync_expected_altitude(self):
+        """Trusts the telemetry again once it is consistent: it agrees with the expected
+        altitude, or it did not change over a move without a vertical component (so the
+        expected altitude is off because a vertical move was not executed, not stale)."""
+        if self.expected_altitude is None:
+            return
+        agrees = abs(self.last_altitude - self.expected_altitude) <= ALTITUDE_AGREEMENT_M
+        steady = (
+            self.altitude_before_move is not None
+            and abs(self.current_move[2]) < ALTITUDE_EPSILON_M
+            and abs(self.last_altitude - self.altitude_before_move) <= ALTITUDE_AGREEMENT_M
+        )
+        if agrees or steady:
+            self.expected_altitude = None
+
+    def _drone_move(self, move):
+        """Rotate the VLM's camera-frame move by the heading at photo time, so the drone
+        flies where the model pointed in the image (see mission_control/utils/heading.py)."""
+        if move is None or not self.heading_compensation:
+            return move
+        if self.photo_yaw is None:
+            logger.warning("[SEARCH] No yaw in telemetry; sending move without heading compensation.")
+            return move
+        drone_move = to_drone_command(tuple(move), self.photo_yaw)
+        logger.info(
+            f"[SEARCH] Heading compensation: VLM move {tuple(move)} at yaw "
+            f"{math.degrees(self.photo_yaw):.0f} deg -> drone command {drone_move}"
+        )
+        return drone_move
+
+    def _clamp_to_altitude_limits(self, move):
+        """The VLM sometimes ignores the altitude limits, so a vertical move that would
+        end outside them is changed to stop exactly at the limit (or to climb back to the
+        minimum if the drone is already below it). The model is told about it in the next
+        observation, the same way the training env reports it."""
+        self.pending_feedback = format_move_feedback(True, "", True)
+        if move is None or self.last_altitude is None:
+            return move
+
+        x, y, z = move
+        readings = [self.last_altitude]
+        if self.expected_altitude is not None:
+            readings.append(self.expected_altitude)
+        lowest, highest = min(readings), max(readings)
+
+        # Vertical moves that end exactly at the limits.
+        floor_z = self.min_altitude - lowest
+        if lowest >= self.min_altitude - ALTITUDE_NOISE_M:
+            floor_z = min(floor_z, 0.0)
+        ceiling_z = self.max_altitude - highest
+        if highest <= self.max_altitude + ALTITUDE_NOISE_M:
+            ceiling_z = max(ceiling_z, 0.0)
+        if floor_z - ALTITUDE_EPSILON_M <= z <= ceiling_z + ALTITUDE_EPSILON_M:
+            return move
+        clamped_z = round(min(max(z, floor_z), ceiling_z), 2)
+
+        logger.warning(
+            f"[SEARCH] Move {move} from {lowest:.1f}m (telemetry {self.last_altitude:.1f}m) "
+            f"would leave the altitude limits [{self.min_altitude:.1f}m, {self.max_altitude:.1f}m]. "
+            f"Changing z to {clamped_z:.1f}."
+        )
+        clamped = (x, y, clamped_z)
+        reason = altitude_limit_reason(self.min_altitude, self.max_altitude)
+        self.pending_feedback = format_move_feedback(False, reason, any(clamped))
+        return clamped
 
     # We need to know, in case of connection loss, if command was delivered, and the move performed.
     async def handle_move_started(self, event: MoveStarted):
@@ -210,12 +349,17 @@ class SearchOrchestrator:
             else:
                 logger.warning(f"[SEARCH] Move failed (attempt {self.move_failures}). Retrying...")
                 self.state = MissionState.WAITING_FOR_ACK
-                command = ExecuteMoveCommand(drone_id=self.drone_id, move=self.current_move)
+                command = ExecuteMoveCommand(drone_id=self.drone_id, move=self.current_drone_move)
                 await self.event_bus.publish(command)
             return
 
         self.move_failures = 0
         self.moves_performed += 1
+        x, y = self.position_xy
+        self.position_xy = (x + self.current_move[0], y + self.current_move[1])
+        self.feedback = self.pending_feedback
+        self.altitude_before_move = self.last_altitude
+        self.expected_altitude = self.planned_altitude
 
         self.state = MissionState.WAITING_FOR_DRONE
         await self.event_bus.publish(
@@ -234,7 +378,7 @@ class SearchOrchestrator:
             self.state = MissionState.PAUSED
         elif self.state == MissionState.WAITING_FOR_ACK:
             self.pending_command = ExecuteMoveCommand(
-                drone_id=self.drone_id, move=self.current_move
+                drone_id=self.drone_id, move=self.current_drone_move
             )
             self.state = MissionState.PAUSED
 

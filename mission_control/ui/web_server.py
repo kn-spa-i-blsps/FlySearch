@@ -236,9 +236,8 @@ class WebServer:
             "glimpses": str(req.glimpses),
             "minimum_altitude": str(req.min_altitude),
             "maximum_altitude": str(req.max_altitude),
+            "area": str(req.area),
         }
-        if req.prompt_type == "FS-1":
-            kv["area"] = str(req.area)
 
         event = StartMissionCommand(
             mission_id=req.mission_id,
@@ -270,7 +269,7 @@ class WebServer:
     def _load_mission_defaults(self) -> dict:
         defaults = {
             "drone_id": "drone_01",
-            "prompt_type": "FS-1",
+            "prompt_type": "RL",
             "search_object": "",
             "glimpses": 10,
             "area": 80,
@@ -283,7 +282,11 @@ class WebServer:
                 saved = json.load(file)
             if not isinstance(saved, dict):
                 raise ValueError("Mission defaults must be a JSON object.")
-            return {**defaults, **saved}
+            merged = {**defaults, **saved}
+            # Files saved before the RL prompt replaced FS-1/FS-2 name a prompt that no longer exists.
+            if merged["prompt_type"] != "RL":
+                merged["prompt_type"] = defaults["prompt_type"]
+            return merged
         except FileNotFoundError:
             return defaults
         except (json.JSONDecodeError, ValueError, OSError) as e:
@@ -469,9 +472,8 @@ class WebServer:
                         </div>
                         <div class="form-group">
                             <label>Search Pattern (Prompt Type)</label>
-                            <select id="prompt_type" onchange="toggleArea()">
-                                <option value="FS-1">FS-1 (Area Search)</option>
-                                <option value="FS-2">FS-2 (Path/Generic Search)</option>
+                            <select id="prompt_type">
+                                <option value="RL">RL (training prompt, tool calling)</option>
                             </select>
                         </div>
                         <div class="form-group">
@@ -482,7 +484,7 @@ class WebServer:
                             <label>Max Moves (Glimpses)</label>
                             <input type="number" id="glimpses" required>
                         </div>
-                        <div class="form-group" id="area-group">
+                        <div class="form-group">
                             <label>Search Area (m x m)</label>
                             <input type="number" id="area">
                         </div>
@@ -510,8 +512,8 @@ class WebServer:
                             <label>Model backend</label>
                             <select id="model_backend">
                                 <option value="openai">OpenAI</option>
+                                <option value="vllm">vLLM (FlyLoRA / Qwen)</option>
                                 <option value="gemini">Gemini</option>
-                                <option value="vllm">vLLM</option>
                             </select>
                         </div>
                         <div class="form-group">
@@ -552,11 +554,6 @@ class WebServer:
             </div>
 
             <script>
-                function toggleArea() {{
-                    const type = document.getElementById('prompt_type').value;
-                    document.getElementById('area-group').style.display = type === 'FS-1' ? 'block' : 'none';
-                }}
-                
                 const missionDefaults = {mission_defaults_json};
 
                 document.getElementById("drone_id").value = missionDefaults.drone_id;
@@ -566,8 +563,6 @@ class WebServer:
                 document.getElementById("area").value = missionDefaults.area;
                 document.getElementById("min_altitude").value = missionDefaults.min_altitude;
                 document.getElementById("max_altitude").value = missionDefaults.max_altitude;
-
-                toggleArea();
 
                 document.getElementById('mission-form').addEventListener('submit', async (e) => {{
                     e.preventDefault();
@@ -629,8 +624,8 @@ class WebServer:
                 document.getElementById("vlm-form").addEventListener("submit", async (e) => {{
                     e.preventDefault();
 
-                    const selectedBackend = document.getElementById("model_backend").value;
-                    const model_backend = selectedBackend === "vllm" ? "openai" : selectedBackend;
+                    // "vllm" is its own backend (VllmFactory, VLLM_BASE_URL), not OpenAI.
+                    const model_backend = document.getElementById("model_backend").value;
                     const model_name = document.getElementById("model_name").value;
                     
                     const message = document.getElementById("vlm-message");

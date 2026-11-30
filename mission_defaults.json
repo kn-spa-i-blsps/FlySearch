@@ -1,6 +1,6 @@
 {
     "drone_id": "drone_01",
-    "prompt_type": "FS-1",
+    "prompt_type": "RL",
     "search_object": "",
     "glimpses": 10,
     "area": 80,
